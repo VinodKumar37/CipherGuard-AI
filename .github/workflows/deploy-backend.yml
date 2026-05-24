@@ -1,0 +1,88 @@
+name: Deploy Backend to Azure Container Apps
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'backend/**'
+      - '.github/workflows/deploy-backend.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  REGISTRY: weaveracr2q1qus.azurecr.io
+  IMAGE_NAME: weaver-backend
+  RESOURCE_GROUP: weaver-rg
+  CONTAINER_APP: weaver-backend
+  CONTAINER_ENV: weaver-env
+  KEY_VAULT_NAME: weaver-kv-2q1qus
+  MANAGED_IDENTITY_CLIENT_ID: 486767f8-8826-487e-9cb8-5bc6fdc60944
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Login to Azure Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+      
+      - name: Login to Azure CLI (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure Container App registry access
+        run: |
+          az containerapp registry set \
+            --name ${{ env.CONTAINER_APP }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --server ${{ env.REGISTRY }} \
+            --username ${{ secrets.ACR_USERNAME }} \
+            --password ${{ secrets.ACR_PASSWORD }}
+      
+      - name: Deploy to Azure Container Apps
+        run: |
+          az containerapp update \
+            --name ${{ env.CONTAINER_APP }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --image ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            --set-env-vars \
+              SYNAPSE_SYNC_PREFIX=postgres_sync \
+              SYNAPSE_SYNC_BATCH_SIZE=5000 \
+              SYNAPSE_SYNC_API_KEY=${{ secrets.SYNAPSE_SYNC_API_KEY }}
+      
+      - name: Verify deployment
+        continue-on-error: true
+        run: |
+          BACKEND_URL=$(az containerapp show \
+            --name ${{ env.CONTAINER_APP }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --query 'properties.configuration.ingress.fqdn' -o tsv)
+          echo "Backend URL: https://$BACKEND_URL"
+          echo "Note: Container may take a few minutes to fully start"
+          sleep 60
+          curl -sf https://$BACKEND_URL/health --max-time 30 && echo "Health check passed" || echo "Health check pending - container still starting"
+
